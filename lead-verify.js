@@ -86,18 +86,36 @@
     expired: 'That code has expired. Tap "Send a new code".',
     too_many_tries: 'Too many tries. Tap "Send a new code".',
     too_soon: 'We just sent one. Please wait a moment.',
-    no_more: 'We can\'t send any more codes. Tap "I can\'t get the code" and we\'ll call you.',
+    no_more: 'We can\'t send any more codes to this number. If it\'s wrong, tap "Wrong number? Change it".',
     phone_limit: 'We can\'t send any more codes to this number today.',
-    daily_limit: 'We can\'t send codes right now. Tap "I can\'t get the code" and we\'ll call you.'
+    daily_limit: 'We can\'t send codes right now. Please try again later.'
   };
-  function askCode(url, headers, d) {
+  /* Their corrected mobile, or '' if they go back to the code. */
+  function askNumber() {
+    return new Promise(function (done) {
+      var b = open('What\'s your mobile number?', '<p>We\'ll text a new code to this number.</p>' +
+        '<input id="lv-phone" style="letter-spacing:.04em" type="tel" inputmode="tel" autocomplete="tel" maxlength="16" aria-label="Mobile number">' +
+        '<button type="button" class="go">Text me a code</button><button type="button" class="ln no">Back</button>');
+      var inp = b.q('input');
+      function go() {
+        var n = inp.value.replace(/\D/g, '').replace(/^(00)?61/, '0').replace(/^00/, '0');
+        if (!/^04\d{8}$/.test(n)) { b.say('Please enter an Australian mobile, like 0412 345 678.'); return inp.focus(); }
+        b.close(); done(n);
+      }
+      inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
+      b.q('.go').addEventListener('click', go);
+      b.q('.no').addEventListener('click', function () { b.close(); done(''); });
+      inp.focus();
+    });
+  }
+  function askCode(url, headers, d, pause) {
     return new Promise(function (done) {
       var end = String(d.phone_end || '').replace(/\D/g, '');
       var b = open('Enter the code we texted you',
         '<p>We sent a 6-digit code to your mobile' + (end ? ' ending in <strong>' + end + '</strong>' : '') + '. It confirms your number so your installer can reach you.</p>' +
         '<input id="lv-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="6-digit code">' +
         '<button type="button" class="go">Confirm</button><button type="button" class="ln re">Send a new code</button>' +
-        '<button type="button" class="ln no">I can\'t get the code</button>');
+        '<button type="button" class="ln no">Wrong number? Change it</button>');
       var inp = b.q('input'), go = b.q('.go'), re = b.q('.re'), busy = false, timer;
       function post(body) {
         return fetch(url.replace(/submit-lead$/, 'lead-pin'), { method: 'POST', headers: headers, body: JSON.stringify(body) })
@@ -137,9 +155,12 @@
           if (r.error !== 'no_more' && r.error !== 'phone_limit' && r.error !== 'daily_limit') wait(10);
         }).catch(function () { b.say('We couldn\'t reach our server. Check your connection and try again.'); wait(5); });
       });
-      /* The lead is already saved and waiting for a person to look at it. */
-      b.q('.no').addEventListener('click', finish);
-      wait(30); inp.focus();
+      /* No way past the code: a mistyped mobile gets corrected and texted instead. */
+      b.q('.no').addEventListener('click', function () {
+        clearInterval(timer); b.close();
+        askNumber().then(function (p) { p ? done({ phone: p }) : askCode(url, headers, d, 5).then(done); });
+      });
+      wait(pause || 30); inp.focus();
     });
   }
 
@@ -185,7 +206,12 @@
       var d = await res.clone().json().catch(function () { return {}; });
       /* A token works once. A wrong phone number is caught before it's used. */
       if (res.ok || res.status === 403) reset();
-      if (d && d.verify && d.verify_id) return askCode(url, headers, d);
+      if (d && d.verify && d.verify_id) {
+        var a = await askCode(url, headers, d);
+        if (a instanceof Response) return a;
+        payload.phone = a.phone; i = -1;                   /* corrected mobile: send again */
+        t = await token(8000); continue;
+      }
       if (res.status !== 403 || !d || d.error !== 'not_allowed' || i >= 3) return (!res.ok && failed(d)) || res;
       t = await askHuman();
       if (!t) return failed(d) || res;
